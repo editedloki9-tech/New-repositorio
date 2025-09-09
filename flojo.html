@@ -1,0 +1,218 @@
+<!doctype html>
+
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Lista LC / LF — Captura rápida</title>
+  <style>
+    :root{font-family:system-ui,-apple-system,Segoe UI,Roboto,'Helvetica Neue',Arial;}
+    body{max-width:920px;margin:18px auto;padding:18px}
+    h1{font-size:20px;margin:0 0 10px}
+    .row{display:flex;gap:8px;align-items:center}
+    input[type=text]{flex:1;padding:8px;border:1px solid #ccc;border-radius:6px}
+    button{padding:8px 10px;border-radius:6px;border:0;background:#0b76ef;color:#fff;cursor:pointer}
+    button.ghost{background:#eee;color:#111}
+    table{width:100%;border-collapse:collapse;margin-top:12px}
+    th,td{padding:8px;border:1px solid #ddd;text-align:left}
+    .small{font-size:13px;color:#666}
+    #video{width:320px;height:180px;background:#000;border-radius:6px}
+    .controls{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+    .status{margin-top:8px;font-size:13px}
+    .actions button{margin-right:6px}
+  </style>
+</head>
+<body>
+  <h1>Capturador rápido de códigos <span class="small">(LC / LF + 6 dígitos)</span></h1>  <div class="row">
+    <input id="codeInput" placeholder="Ej: LC993880" aria-label="Código LC o LF" />
+    <button id="addBtn">Agregar</button>
+    <button id="startCamBtn" class="ghost">Abrir cámara</button>
+    <button id="downloadBtn" class="ghost">Descargar Excel</button>
+  </div>
+  <div class="small">Puedes escribir manualmente el código o usar la cámara para apuntar al rótulo. La app intentará extraer el primer texto que parezca 'LC' o 'LF' seguido de 6 dígitos.</div>  <div class="controls">
+    <video id="video" autoplay muted playsinline></video>
+    <canvas id="canvas" style="display:none"></canvas>
+    <div>
+      <div class="row"><button id="snapBtn" class="ghost">Tomar foto</button><button id="ocrBtn" class="ghost">OCR + Agregar</button></div>
+      <div class="status" id="status">Estado: listo</div>
+      <div class="small">Consejo: acerca la cámara hasta que el número grande sea legible en la previsualización y presiona "Tomar foto".</div>
+    </div>
+  </div>  <table id="listTable">
+    <thead><tr><th>#</th><th>Código</th><th>Fecha</th><th>Acciones</th></tr></thead>
+    <tbody></tbody>
+  </table>  <script>
+    /*
+      Dependencias desde CDN (se añaden dinámicamente):
+       - Tesseract.js para OCR
+       - SheetJS (xlsx) para exportar .xlsx
+      El HTML/JS funciona en un solo archivo. Guarda en localStorage automáticamente.
+    */
+
+    // Cargar librerías de CDN (dinámico)
+    function loadScript(src){
+      return new Promise((res,rej)=>{
+        const s=document.createElement('script');s.src=src;s.onload=res;s.onerror=rej;document.head.appendChild(s);
+      });
+    }
+
+    // Intentar cargar Tesseract y SheetJS (CDN). Si falla, la app seguirá para CSV.
+    const tesseractCDN='https://unpkg.com/tesseract.js@2.1.5/dist/tesseract.min.js';
+    const xlsxCDN='https://cdn.sheetjs.com/xlsx-0.19.2/package/dist/xlsx.full.min.js';
+
+    let TesseractLib=null;
+    loadScript(tesseractCDN).then(()=>{ TesseractLib=window.Tesseract; console.log('Tesseract cargado'); }).catch(()=>console.warn('No se pudo cargar Tesseract. OCR no disponible.'));
+    loadScript(xlsxCDN).then(()=>console.log('SheetJS cargado')).catch(()=>console.warn('SheetJS no disponible — se usará CSV.'));
+
+    // Elementos
+    const codeInput=document.getElementById('codeInput');
+    const addBtn=document.getElementById('addBtn');
+    const downloadBtn=document.getElementById('downloadBtn');
+    const listTableBody=document.querySelector('#listTable tbody');
+    const statusEl=document.getElementById('status');
+    const startCamBtn=document.getElementById('startCamBtn');
+    const video=document.getElementById('video');
+    const canvas=document.getElementById('canvas');
+    const snapBtn=document.getElementById('snapBtn');
+    const ocrBtn=document.getElementById('ocrBtn');
+
+    // Regex: acepta LC o LF (mayúsculas/minúsculas) seguidas de 6 dígitos.
+    const CODE_REGEX=/\b(?:LC|LF)\s*([0-9]{6})\b/i; // busca la forma exacta
+
+    // Estado
+    let items = JSON.parse(localStorage.getItem('lc_list')||'[]');
+    let mediaStream=null;
+
+    function save(){ localStorage.setItem('lc_list', JSON.stringify(items)); }
+
+    function render(){
+      listTableBody.innerHTML='';
+      items.forEach((it,i)=>{
+        const tr=document.createElement('tr');
+        tr.innerHTML=`<td>${i+1}</td><td>${it.code}</td><td>${new Date(it.date).toLocaleString()}</td>
+          <td class="actions"><button data-i="${i}" class="editBtn">Editar</button><button data-i="${i}" class="delBtn">Eliminar</button></td>`;
+        listTableBody.appendChild(tr);
+      });
+      attachRowListeners();
+    }
+
+    function attachRowListeners(){
+      document.querySelectorAll('.delBtn').forEach(b=>b.onclick=(e)=>{ const i=+e.target.dataset.i; if(confirm('Eliminar '+items[i].code+' ?')){ items.splice(i,1); save(); render(); }});
+      document.querySelectorAll('.editBtn').forEach(b=>b.onclick=(e)=>{ const i=+e.target.dataset.i; const newCode=prompt('Editar código', items[i].code); if(newCode){ const validated=validateAndNormalize(newCode); if(validated){ items[i].code=validated; save(); render(); } else alert('Código inválido. Debe ser LC o LF y 6 dígitos.'); }});
+    }
+
+    function validateAndNormalize(raw){
+      if(!raw) return null;
+      const trimmed = raw.toString().trim().toUpperCase();
+      const m = trimmed.match(CODE_REGEX);
+      if(m){
+        const prefix = trimmed.slice(0,2).toUpperCase();
+        const digits = m[1];
+        return prefix + digits; // en formato LC######
+      }
+      return null;
+    }
+
+    addBtn.onclick=()=>{
+      const v=codeInput.value;
+      const ok=validateAndNormalize(v);
+      if(!ok){ alert('Código inválido. Formato: LC o LF seguido de 6 dígitos, por ejemplo LC993880'); return; }
+      items.push({code:ok, date: new Date().toISOString()}); save(); render(); codeInput.value='';
+    };
+
+    downloadBtn.onclick=async()=>{
+      if(items.length===0){ alert('No hay elementos para descargar'); return; }
+
+      // Preparar datos
+      const rows=[['Código','Fecha']];
+      items.forEach(it=>rows.push([it.code, new Date(it.date).toLocaleString()]));
+
+      if(window.XLSX){
+        const wb=XLSX.utils.book_new();
+        const ws=XLSX.utils.aoa_to_sheet(rows);
+        XLSX.utils.book_append_sheet(wb,ws,'Hoja1');
+        const wbout=XLSX.write(wb,{bookType:'xlsx',type:'array'});
+        const blob=new Blob([wbout],{type:'application/octet-stream'});
+        const url=URL.createObjectURL(blob);
+        const a=document.createElement('a'); a.href=url; a.download='lc_list.xlsx'; document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+      } else {
+        // CSV fallback
+        const csv = rows.map(r=>r.map(c=>`"${String(c).replace(/"/g,'""')}"`).join(',')).join('\n');
+        const blob=new Blob([csv],{type:'text/csv'});
+        const url=URL.createObjectURL(blob);
+        const a=document.createElement('a'); a.href=url; a.download='lc_list.csv'; document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+      }
+    };
+
+    render();
+
+    // Cámara
+    startCamBtn.onclick=async()=>{
+      if(mediaStream){ stopCamera(); startCamBtn.textContent='Abrir cámara'; return; }
+      try{
+        mediaStream = await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}, audio:false});
+        video.srcObject = mediaStream; startCamBtn.textContent='Detener cámara'; statusEl.textContent='Estado: cámara abierta';
+      }catch(err){ alert('No se pudo acceder a la cámara: '+err.message); }
+    };
+
+    function stopCamera(){ if(mediaStream){ mediaStream.getTracks().forEach(t=>t.stop()); mediaStream=null; video.srcObject=null; statusEl.textContent='Estado: cámara detenida'; }}
+
+    snapBtn.onclick=()=>{
+      if(!mediaStream){ alert('Primero abre la cámara'); return; }
+      const w=video.videoWidth, h=video.videoHeight; canvas.width=w; canvas.height=h; const ctx=canvas.getContext('2d'); ctx.drawImage(video,0,0,w,h);
+      statusEl.textContent='Estado: foto tomada';
+    };
+
+    ocrBtn.onclick=async()=>{
+      if(!mediaStream && canvas.width===0){ alert('Abre la cámara y toma una foto primero'); return; }
+
+      // Si aún no hay imagen en canvas, capturar ahora
+      if(canvas.width===0 || canvas.height===0){ snapBtn.click(); }
+
+      statusEl.textContent='Estado: procesando OCR...';
+      try{
+        if(window.Tesseract && TesseractLib){
+          const dataUrl = canvas.toDataURL('image/jpeg',0.9);
+          const worker = TesseractLib.createWorker({logger:m=>{ /* opcional: console.log(m) */ }});
+          await worker.load(); await worker.loadLanguage('eng'); await worker.initialize('eng');
+          const { data: { text }} = await worker.recognize(dataUrl);
+          await worker.terminate();
+          statusEl.textContent='OCR listo';
+          const code = findCodeInText(text);
+          if(code){ items.push({code, date:new Date().toISOString()}); save(); render(); statusEl.textContent='Agregado: '+code; }
+          else{ statusEl.textContent='No se encontró código válido. Texto detectado: '+(text||'[vacío]'); alert('No se detectó LC/LF con 6 dígitos. Revisa la foto o intenta acercarte más.'); }
+        } else {
+          // Si Tesseract no está disponible, usar lectura básica con canvas -> toDataURL luego prompt para permitir usuario copiar
+          statusEl.textContent='OCR no disponible (sin Tesseract). Copia manualmente del recuadro.';
+          const dataUrl = canvas.toDataURL('image/jpeg',0.9);
+          const w=window.open(); w.document.write('<img src="'+dataUrl+'" style="max-width:100%"><p>Si ves el código, escríbelo aquí:</p><input id="c"> <button onclick="window.opener.document.getElementById(\'codeInput\').value=document.getElementById(\'c\').value; window.close()">Enviar</button>');
+        }
+      }catch(err){ console.error(err); statusEl.textContent='Error OCR: '+err.message; alert('Error durante el OCR: '+err.message); }
+    };
+
+    function findCodeInText(txt){
+      if(!txt) return null;
+      // Normalizar líneas y espacios
+      const normalized = txt.replace(/[\n\r]/g,' ').replace(/\s+/g,' ');
+      // Buscar patrón
+      const m = normalized.match(CODE_REGEX);
+      if(m){
+        const prefixMatch = normalized.match(/\b(?:LC|LF)/i);
+        const prefix = prefixMatch? prefixMatch[0].toUpperCase() : 'LC';
+        const digits = m[1];
+        return (prefix + digits).toUpperCase();
+      }
+      return null;
+    }
+
+    // Permitir pegar texto y auto-agregar si coincide
+    codeInput.addEventListener('paste', (e)=>{
+      setTimeout(()=>{
+        const ok=validateAndNormalize(codeInput.value);
+        if(ok) { /* opcional: auto-agregar */ }
+      },50);
+    });
+
+    // Seguridad: al cerrar, asegurar cámara parada
+    window.addEventListener('beforeunload', ()=>{ stopCamera(); });
+  </script></body>
+</html>
